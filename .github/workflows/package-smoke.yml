@@ -20,3 +20,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run test:package
+      - name: Test Tier-1 provenance
+        run: node --test dist/plan/test-tier1-public.js dist/plan/test-tier1-rejects.js
