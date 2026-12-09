@@ -14,6 +14,7 @@
  */
 
 import { callModelStructured, type ChatMessage } from '../utils/model-router.js';
+import { hasTier1RejectFields, Tier1Rejects } from './tier1-rejects.js';
 import { tier1PreScreen, type Tier1Config, type Tier1Result } from './tier1-prefilter.js';
 import { detectMode5 } from './probes/mode5-truncation-detection.js';
 
@@ -1695,6 +1696,18 @@ Return a JSON array with one evaluation object per step. ONLY JSON, no prose.`;
 
 // ─── Tier-1 result → StepEvaluation converter ────────────────────────────────
 
+/** Identifies the structural exemption used by the provenance check. */
+export const TIER1_PROVENANCE_EXEMPTION = 'tier1-verified-only.v1';
+
+// Only the fast-reject branch below records origins. Readers may outlive evaluateItem.
+const verifiedTier1StepIds = new WeakMap<StepEvaluation, string>();
+
+/** True while the original result from this evaluator still represents its Tier-1 reject. */
+export function isTier1VerifiedStep(ev: StepEvaluation): boolean {
+  const originalId = verifiedTier1StepIds.get(ev);
+  return originalId !== undefined && originalId === ev.step_id && hasTier1RejectFields(ev);
+}
+
 /**
  * Convert Tier-1 result to StepEvaluation.
  *
@@ -1744,7 +1757,7 @@ export async function evaluateItem(
   const allStepIds = allSteps.map(s => `step_${s.index}`);
 
   let tier1Stats: ItemResult['tier1_stats'] = undefined;
-  let tier1ResolvedEvals: StepEvaluation[] = [];
+  const tier1Rejects = new Tier1Rejects();
   let stepsForTier2: GoldStep[] = allSteps;  // Default: all go to Tier 2
 
   // ── Tier 1 Pre-Screen ──
@@ -1788,7 +1801,9 @@ export async function evaluateItem(
       // Supporting/optional steps: Tier-1 can fast-reject
       if (t1r.routing === 'tier1_unsupported') {
         tier1RejectedSupportingIds.add(t1r.stepId);
-        tier1ResolvedEvals.push(tier1ToStepEval(t1r, goldStep));
+        const reject = tier1ToStepEval(t1r, goldStep);
+        verifiedTier1StepIds.set(reject, t1r.stepId);
+        tier1Rejects.register(reject);
       }
     }
 
@@ -1811,9 +1826,8 @@ export async function evaluateItem(
   // ── Merge: Tier 1 resolved + Tier 2 evaluated ──
   const mergedEvals: StepEvaluation[] = [];
   for (const stepId of allStepIds) {
-    const t1 = tier1ResolvedEvals.find(e => e.step_id === stepId);
     const t2 = tier2Evals.find(e => e.step_id === stepId);
-    mergedEvals.push(t2 ?? t1 ?? {
+    mergedEvals.push(tier1Rejects.select(stepId, t2) ?? {
       step_id: stepId,
       score: 0.0,
       tier: 'none' as SupportTier,
@@ -1833,7 +1847,7 @@ export async function evaluateItem(
   let mandateConflict = inspectMandateVerbatimQuote(item.trace_steps ?? '').status === 'conflict';
   const processedEvals: StepEvaluation[] = mergedEvals.map(ev => {
     // Skip provenance for Tier-1 results (no quotes to check)
-    if (ev.reasoning?.startsWith('[TIER1')) return ev;
+    if (isTier1VerifiedStep(ev)) return ev;
 
     // ADR-0009: provenance + score-floors must use the same evidence source the
     // step was evaluated against. For step_type='answer_consistency' that's the
